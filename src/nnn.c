@@ -216,12 +216,23 @@
 #define LIST_FILES_MAX  (1 << 14) /* Support listing 16K files */
 #define LIST_INPUT_MAX  ((size_t)LIST_FILES_MAX * PATH_MAX)
 #define SCROLLOFF       3 /* Leave top 2 lines */
-#define ONSCREEN        (xlines - 4) /* Leave top 2 and bottom 2 lines */
+#define ONSCREEN        (xlines - 4 - PREVIEW_ROWS) /* Leave top 2 and bottom 2 lines */
 #define COLOR_256       256
 #define CREATE_NEW_KEY  (-1)
 #define SIZE_8KB        (8 * 1024) /* 8 KB in bytes */
 #define SIZE_16MB       (16 * 1024 * 1024) /* 16 MB in bytes */
 #define RM_RECONFIRM    (10) /* Reconfirm rm on deleting more than these number of files */
+
+/* Preview pane layout */
+#define PREVIEW_BORDER_COL (xcols / 2)
+#define PREVIEW_COL        (PREVIEW_BORDER_COL + 2)
+#define PREVIEW_WIDTH      (xcols - PREVIEW_COL - 1)
+#define MIN_PREVIEW_COLS   40
+#define MIN_PREVIEW_LINES  8
+#define PREVIEW_MAX_LINE   4096
+/* Lines occupied by the horizontal preview pane, including its border */
+#define PREVIEW_ROWS       ((cfg.preview && cfg.previewhoriz \
+			    && xlines >= ((MIN_PREVIEW_LINES * 2) + 4)) ? ((xlines - 4) >> 1) : 0)
 
 /* Time intervals */
 #define DBLCLK_INTERVAL_NS (400000000)
@@ -374,7 +385,8 @@ typedef struct {
 	uint_t autoenter  : 1;  /* auto-enter dir in type-to-nav mode */
 	uint_t reserved2  : 1;
 	uint_t useeditor  : 1;  /* Use VISUAL to open text files */
-	uint_t reserved3  : 2;
+	uint_t previewhoriz : 1; /* Preview pane below the list instead of beside */
+	uint_t previewpin : 1;  /* Preview layout set manually, skip auto-pick */
 	uint_t fuzzy      : 1;  /* Use fuzzy filters */
 	uint_t regex      : 1;  /* Use regex filters */
 	uint_t x11        : 1;  /* Copy to system clipboard, show notis, xterm title */
@@ -2781,6 +2793,31 @@ static void copytoclipboard(void)
 		plugscript(utils[UTIL_CBCP], F_NOWAIT | F_NOTRACE);
 }
 #endif
+
+/* Copy a single path to the system clipboard using the .cbcp plugin */
+static bool copypathtoclipboard(const char *fpath)
+{
+	char cmd[CMD_LEN_MAX];
+
+	mkpath(plgpath, utils[UTIL_CBCP], g_buf);
+	if (access(g_buf, X_OK) == -1)
+		return FALSE;
+
+	int fd = create_tmp_file();
+	if (fd == -1)
+		return FALSE;
+
+	/* .cbcp copies NUL-separated entries from the file NNN_SEL points at */
+	bool ret = (write(fd, fpath, xstrlen(fpath) + 1) > 0);
+	close(fd);
+
+	if (ret) {
+		snprintf(cmd, CMD_LEN_MAX, "NNN_SEL='%s' '%s'", g_tmpfpath, g_buf);
+		spawn(utils[UTIL_SH_EXEC], cmd, NULL, NULL, F_MULTI | F_NOTRACE);
+	}
+	unlink(g_tmpfpath);
+	return ret;
+}
 
 static void opstr(char *buf, char *op)
 {
@@ -5630,11 +5667,40 @@ static bool buffer_command_output(char * const cmds[], char *arg1, char *arg2, s
  * Shows the content of a buffer in a floating window.
  * Helps with navigating the entries in the directory.
  */
-static bool show_content_in_floating_window(char *content, size_t content_len, enum action *action, bool perfile)
+static bool show_content_in_floating_window(char *content, size_t content_len, enum action *action, bool perfile, bool keyval)
 {
+	/* Count total lines once */
+	int line_count = 0;
+	for (size_t i = 0; i < content_len; i++) {
+		if (content[i] == '\n')
+			line_count++;
+	}
+	if (content_len > 0 && content[content_len - 1] != '\n')
+		line_count++;
+
+	/* Calculate maximum line width */
+	int max_line_width = 0;
+	char *line_ptr = content;
+	while (line_ptr < content + content_len) {
+		char *next = strchr(line_ptr, '\n');
+		size_t line_len = next ? (size_t)(next - line_ptr) : content_len - (line_ptr - content);
+		if (line_len > (size_t)max_line_width)
+			max_line_width = (int)line_len;
+		if (next)
+			line_ptr = next + 1;
+		else
+			break;
+	}
+
 	/* Calculate window dimensions */
 	int win_height = MIN(20, xlines - 4);
 	int win_width = (xcols * 3) / 4; /* 75% of terminal width */
+
+	/* Shrink to fit short content */
+	if (line_count + 4 < win_height)
+		win_height = line_count + 4;
+	if (win_width > 48 && (max_line_width + 3) < win_width)
+		win_width = MAX(48, max_line_width + 3);
 
 	/* Ensure minimum window size */
 	if (win_height < 5)
@@ -5652,41 +5718,20 @@ static bool show_content_in_floating_window(char *content, size_t content_len, e
 
 	keypad(win, TRUE); /* Enable special keys */
 
-	/* Count total lines once */
-	int line_count = 0;
-	for (size_t i = 0; i < content_len; i++) {
-		if (content[i] == '\n')
-			line_count++;
-	}
-	if (content_len > 0 && content[content_len - 1] != '\n')
-		line_count++;
-
 	/* Display content with scrolling */
 	int max_lines = win_height - 3; /* Account for border and help line */
-	int max_display_width = win_width - 2; /* Account for border */
+	int max_display_width = win_width - 3; /* Account for border and left pad */
 	int scroll_offset = 0;
 	int hscroll_offset = 0; /* Horizontal scroll offset */
-	int max_line_width = 0; /* Maximum line width in content */
 	int ret, x;
 	wint_t ch;
 	bool done = FALSE;
 
-	/* Calculate maximum line width */
-	char *line_ptr = content;
-	while (line_ptr < content + content_len) {
-		char *next = strchr(line_ptr, '\n');
-		size_t line_len = next ? (size_t)(next - line_ptr) : content_len - (line_ptr - content);
-		if (line_len > (size_t)max_line_width)
-			max_line_width = (int)line_len;
-		if (next)
-			line_ptr = next + 1;
-		else
-			break;
-	}
-
 	while (!done) {
 		werase(win);
+		wattron(win, A_DIM);
 		box(win, 0, 0);
+		wattroff(win, A_DIM);
 
 		if (perfile && ndents)
 		{
@@ -5696,9 +5741,9 @@ static bool show_content_in_floating_window(char *content, size_t content_len, e
 			waddstr(win, xitoa(ndents));
 			waddch(win, ' ');
 			getyx(win, ret, x); // ret is used as a dummy
-			wattron(win, A_BOLD);
+			wattron(win, COLOR_PAIR(cfg.curctx + 1) | A_BOLD);
 			waddnstr(win, pdents[cur].name, max_display_width - x - 1);
-			wattroff(win, A_BOLD);
+			wattroff(win, COLOR_PAIR(cfg.curctx + 1) | A_BOLD);
 			waddch(win, ' ');
 		}
 
@@ -5729,11 +5774,27 @@ static bool show_content_in_floating_window(char *content, size_t content_len, e
 			}
 
 			/* Truncate if still too long for display */
-			if (display_len > (size_t)max_display_width) {
-				mvwaddnstr(win, display_line, 1, display_start, max_display_width);
-			} else {
-				mvwaddnstr(win, display_line, 1, display_start, display_len);
+			if (display_len > (size_t)max_display_width)
+				display_len = (size_t)max_display_width;
+
+			/* Highlight the "Label:" prefix of key-value lines */
+			size_t label = 0;
+			if (keyval && !hscroll_offset) {
+				for (size_t k = 0; (k < display_len) && (k < 12); ++k) {
+					if (display_start[k] == ':') {
+						label = k + 1;
+						break;
+					}
+				}
 			}
+
+			if (label) {
+				wattron(win, COLOR_PAIR(cfg.curctx + 1) | A_BOLD);
+				mvwaddnstr(win, display_line, 2, display_start, (int)label);
+				wattroff(win, COLOR_PAIR(cfg.curctx + 1) | A_BOLD);
+				waddnstr(win, display_start + label, (int)(display_len - label));
+			} else
+				mvwaddnstr(win, display_line, 2, display_start, (int)display_len);
 
 			if (next) {
 				current = next + 1;
@@ -5760,9 +5821,11 @@ static bool show_content_in_floating_window(char *content, size_t content_len, e
 		}
 
 		/* Show help hint */
+		wattron(win, A_DIM);
 		mvwaddstr(win, win_height - 1, 1, "q/ESC:close  arrows:scroll");
 		if (perfile)
 			waddstr(win, "  n/j:next  p/k:prev");
+		wattroff(win, A_DIM);
 
 		wrefresh(win);
 
@@ -5829,19 +5892,120 @@ static bool show_content_in_floating_window(char *content, size_t content_len, e
 	}
 
 	delwin(win);
-	refresh(); /* Refresh main screen */
+	touchwin(stdscr); /* Repaint fully to clear window leftovers */
+	refresh();
 	return TRUE;
 }
 
+/* Compose labeled details for the entry at fpath into a malloc'd buffer */
+static char *xstatdetails(const char *fpath, const struct stat *sb, const char *fileout, size_t *lenout)
+{
+	size_t sz = PATH_MAX + (fileout ? xstrlen(fileout) : 0) + 1024;
+	size_t len = 0;
+	char *buf = malloc(sz);
+
+	if (!buf)
+		return NULL;
+
+	const char *type = S_ISREG(sb->st_mode) ? "regular file"
+			   : (S_ISDIR(sb->st_mode) ? "directory"
+			   : (S_ISLNK(sb->st_mode) ? "symbolic link"
+			   : (S_ISFIFO(sb->st_mode) ? "fifo"
+			   : (S_ISSOCK(sb->st_mode) ? "socket"
+			   : (S_ISBLK(sb->st_mode) ? "block device"
+			   : (S_ISCHR(sb->st_mode) ? "character device" : "unknown"))))));
+
+	len += snprintf(buf + len, sz - len, "%-10s%s\n", "Type:", type);
+
+	if (S_ISLNK(sb->st_mode)) {
+		char target[PATH_MAX];
+		ssize_t r = readlink(fpath, target, sizeof(target) - 1);
+
+		if (r > 0) {
+			target[r] = '\0';
+			len += snprintf(buf + len, sz - len, "%-10s%s%s\n", "Target:", target,
+					(access(fpath, F_OK) == -1) ? " (broken)" : "");
+		}
+	}
+
+	/* `file` prints the description first, then the mime type */
+	if (fileout) {
+		static const char * const label[] = {"Info:", "Mime:"};
+		const char *line = fileout;
+
+		for (size_t i = 0; (i < ELEMENTS(label)) && *line; ++i) {
+			const char *end = strchr(line, '\n');
+			int linelen = end ? (int)(end - line) : (int)xstrlen(line);
+
+			if (linelen > 0)
+				len += snprintf(buf + len, sz - len, "%-10s%.*s\n",
+						label[i], linelen, line);
+			line = end ? end + 1 : line + linelen;
+		}
+	}
+
+	if (S_ISDIR(sb->st_mode)) {
+		DIR *dirp = opendir(fpath);
+
+		if (dirp) {
+			int count = 0;
+			struct dirent *dp;
+
+			while ((dp = readdir(dirp)))
+				if (!(dp->d_name[0] == '.' && (!dp->d_name[1]
+				    || (dp->d_name[1] == '.' && !dp->d_name[2]))))
+					++count;
+			closedir(dirp);
+
+			len += snprintf(buf + len, sz - len, "%-10s%d\n", "Entries:", count);
+		}
+	} else if (sb->st_size < 1024)
+		len += snprintf(buf + len, sz - len, "%-10s%s\n", "Size:", coolsize(sb->st_size));
+	else
+		len += snprintf(buf + len, sz - len, "%-10s%s (%llu B)\n", "Size:",
+				coolsize(sb->st_size), (ullong_t)sb->st_size);
+
+	len += snprintf(buf + len, sz - len, "%-10s%s (%o)\n", "Perms:",
+			get_lsperms(sb->st_mode), (uint_t)(sb->st_mode & 07777));
+#ifndef NOUG
+	len += snprintf(buf + len, sz - len, "%-10s%s:", "Owner:", getpwname(sb->st_uid));
+	len += snprintf(buf + len, sz - len, "%s\n", getgrname(sb->st_gid));
+#else
+	len += snprintf(buf + len, sz - len, "%-10s%s:", "Owner:", xitoa(sb->st_uid));
+	len += snprintf(buf + len, sz - len, "%s\n", xitoa(sb->st_gid));
+#endif
+
+	static const char * const tlabel[] = {"Modified:", "Accessed:", "Changed:"};
+	const time_t tval[] = {sb->st_mtime, sb->st_atime, sb->st_ctime};
+
+	for (size_t i = 0; i < ELEMENTS(tval); ++i) {
+		struct tm t;
+
+		localtime_r(&tval[i], &t);
+		len += snprintf(buf + len, sz - len, "%-10s%d-%02d-%02d %02d:%02d:%02d\n",
+				tlabel[i], t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+				t.tm_hour, t.tm_min, t.tm_sec);
+	}
+
+	len += snprintf(buf + len, sz - len, "%-10s%llu\n", "Inode:", (ullong_t)sb->st_ino);
+	if (!S_ISDIR(sb->st_mode) && sb->st_nlink > 1)
+		len += snprintf(buf + len, sz - len, "%-10s%llu\n", "Links:",
+				(ullong_t)sb->st_nlink);
+
+	*lenout = len;
+	return buf;
+}
+
 /*
- * Follows the stat(1) output closely
+ * Native file details plus description and mime type from file(1)
  * Displays output in a floating ncurses window
  */
 static bool show_stats(char *pathbuf, char *dir)
 {
-	char *content = NULL;
-	size_t content_len = 0;
+	char *content, *fileout;
+	size_t content_len, fileoutlen;
 	enum action action;
+	struct stat sb;
 	bool ret;
 
 	char * const cmds[] = {
@@ -5849,28 +6013,34 @@ static bool show_stats(char *pathbuf, char *dir)
 		("file " FILE_MIME_OPTS),
 #endif
 		"file -b",
-#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__APPLE__) || defined(__DragonFly__)
-		"stat -x",
-#else
-		"stat",
-#endif
 	};
 
 	do {
 		mkpath(dir, pdents[cur].name, pathbuf);
 
-		if (!buffer_command_output(cmds, pathbuf, NULL, ELEMENTS(cmds), &content, &content_len)) {
+		if (lstat(pathbuf, &sb) == -1) {
+			ret = FALSE;
+			break;
+		}
+
+		fileout = NULL;
+		fileoutlen = 0;
+		/* file(1) merely echoes the type for the rest */
+		if (S_ISREG(sb.st_mode))
+			buffer_command_output(cmds, pathbuf, NULL, ELEMENTS(cmds), &fileout, &fileoutlen);
+
+		content_len = 0;
+		content = xstatdetails(pathbuf, &sb, fileout, &content_len);
+		free(fileout);
+
+		if (!content) {
 			ret = FALSE;
 			break;
 		}
 
 		action = SEL_MAX;
-
-		ret = show_content_in_floating_window(content, content_len, &action, TRUE);
-
+		ret = show_content_in_floating_window(content, content_len, &action, TRUE, TRUE);
 		free(content);
-		content = NULL;
-		content_len = 0;
 
 		if (!ret)
 			break;
@@ -6450,6 +6620,7 @@ static void show_help(const char *path)
 		 "b^R  Rename/dup%14r  Batch rename\n"
 		  "cz  Archive%17e  Edit file\n"
 		  "c*  Toggle exe%14>  Export list\n"
+		  "cy  Copy hovered path%07V  Preview vert/horz\n"
 	    "6Space +  (Un)select%12m-m  Select range/clear\n"
 	          "ca  Select all%14A  Invert sel\n"
 	       "9p ^P  Copy here%12w ^W  Cp/mv sel as\n"
@@ -6591,7 +6762,8 @@ static void run_cmd_as_plugin(const char *file, ushort_t flags, enum action *act
 		char * const cmds[] = { utils[UTIL_SH_EXEC], };
 
 		if (buffer_command_output(cmds, g_buf, NULL, ELEMENTS(cmds), &content, &content_len))
-			show_content_in_floating_window(content, content_len, action, strstr(g_buf, "$nnn") != NULL);
+			show_content_in_floating_window(content, content_len, action,
+							strstr(g_buf, "$nnn") != NULL, FALSE);
 		free(content);
 	} else
 		spawn(utils[UTIL_SH_EXEC], g_buf, NULL, NULL, flags);
@@ -7119,8 +7291,7 @@ static void *du_worker_loop(void *p_data)
 	const int core = (int)pdata->core;
 	du_task task = {0};
 
-#ifdef __linux__
-#ifndef __TERMUX__
+#if defined(__linux__) && !defined(__TERMUX__) && !defined(__ANDROID__)
 	/* Pin thread to specific CPU core for better cache locality and parallelism */
 	cpu_set_t cpuset;
 	CPU_ZERO(&cpuset);
@@ -7128,7 +7299,6 @@ static void *du_worker_loop(void *p_data)
 	if (num_cpus > 0)
 		CPU_SET(core % num_cpus, &cpuset);
 	pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
-#endif
 #endif
 
 	for (;;) {
@@ -8117,12 +8287,6 @@ static inline void markhovered(void)
 	}
 }
 
-#define PREVIEW_BORDER_COL (xcols / 2)
-#define PREVIEW_COL        (PREVIEW_BORDER_COL + 2)
-#define PREVIEW_WIDTH      (xcols - PREVIEW_COL - 1)
-#define MIN_PREVIEW_COLS   40
-#define PREVIEW_MAX_LINE   4096
-
 /* Check if a file is likely text by reading initial bytes */
 static bool is_text_file(const char *fpath)
 {
@@ -8194,16 +8358,36 @@ static void preview_pane(const char *path)
 	if (!ndents || !cfg.preview)
 		return;
 
-	int previewcol = PREVIEW_BORDER_COL;
-	int previewwidth = PREVIEW_WIDTH;
+	int previewcol, previewwidth, previewrow;
+	int maxrows = xlines - 2; /* One past the last content row */
 
-	if (previewwidth < MIN_PREVIEW_COLS)
-		return;
+	if (cfg.previewhoriz) {
+		int prows = PREVIEW_ROWS;
 
-	/* Draw vertical border */
-	for (int i = 0; i < xlines - 1; ++i) {
-		move(i, previewcol);
-		addch(ACS_VLINE | A_DIM);
+		if (!prows) /* Terminal too short */
+			return;
+
+		previewcol = 2;
+		previewwidth = xcols - previewcol - 1;
+		previewrow = xlines - 1 - prows;
+
+		/* Draw horizontal border */
+		move(previewrow - 1, 0);
+		for (int i = 0; i < xcols; ++i)
+			addch(ACS_HLINE | A_DIM);
+	} else {
+		previewcol = PREVIEW_COL;
+		previewwidth = PREVIEW_WIDTH;
+		previewrow = 1;
+
+		if (previewwidth < MIN_PREVIEW_COLS)
+			return;
+
+		/* Draw vertical border */
+		for (int i = 0; i < xlines - 1; ++i) {
+			move(i, PREVIEW_BORDER_COL);
+			addch(ACS_VLINE | A_DIM);
+		}
 	}
 
 	char fpath[PATH_MAX];
@@ -8228,7 +8412,7 @@ static void preview_pane(const char *path)
 
 		char widthbuf[16], heightbuf[16];
 		snprintf(widthbuf, sizeof(widthbuf), "%d", previewwidth);
-		snprintf(heightbuf, sizeof(heightbuf), "%d", xlines - 2);
+		snprintf(heightbuf, sizeof(heightbuf), "%d", maxrows - previewrow);
 
 		char *argv[] = {previewer, fpath, widthbuf, heightbuf, NULL};
 		pid_t pid;
@@ -8239,8 +8423,7 @@ static void preview_pane(const char *path)
 			FILE *fp = fdopen(pipefd[0], "r");
 			if (fp) {
 				char line[PREVIEW_MAX_LINE];
-				int row = 1;
-				int maxrows = xlines - 2;
+				int row = previewrow;
 
 				while (row < maxrows && fgets(line, sizeof(line), fp)) {
 					size_t len = xstrlen(line);
@@ -8262,7 +8445,7 @@ static void preview_pane(const char *path)
 							save = line[off + previewwidth];
 							line[off + previewwidth] = '\0';
 						}
-						mvaddstr(row, PREVIEW_COL, line + off);
+						mvaddstr(row, previewcol, line + off);
 						if (save)
 							line[off + previewwidth] = save;
 						++row;
@@ -8292,9 +8475,9 @@ static void preview_pane(const char *path)
 		int count = 0;
 		struct dirent *dp;
 		char namebuf[PATH_MAX];
-		int maxlines = xlines - 4; /* Leave header and status lines */
+		int maxlines = maxrows - previewrow - 1; /* Leave header line */
 
-		mvaddstr(1, PREVIEW_COL, "[directory]");
+		mvaddstr(previewrow, previewcol, "[directory]");
 
 		while ((dp = readdir(dirp)) && count < maxlines) {
 			if (dp->d_name[0] == '.' && (!dp->d_name[1]
@@ -8302,7 +8485,7 @@ static void preview_pane(const char *path)
 				continue;
 			snprintf(namebuf, sizeof(namebuf), "%.*s",
 				 previewwidth, dp->d_name);
-			mvaddstr(2 + count, PREVIEW_COL, namebuf);
+			mvaddstr(previewrow + 1 + count, previewcol, namebuf);
 			++count;
 		}
 		closedir(dirp);
@@ -8315,7 +8498,7 @@ static void preview_pane(const char *path)
 		ssize_t len = readlink(fpath, target, sizeof(target) - 1);
 		if (len > 0) {
 			target[len] = '\0';
-			mvprintw(1, PREVIEW_COL, "-> %.*s", previewwidth - 3, target);
+			mvprintw(previewrow, previewcol, "-> %.*s", previewwidth - 3, target);
 		}
 		/* Resolve symlink for further preview */
 		if (stat(fpath, &sb) == -1)
@@ -8327,13 +8510,13 @@ static void preview_pane(const char *path)
 	/* For regular files, show content preview if text */
 	if (S_ISREG(sb.st_mode)) {
 		if (sb.st_size == 0) {
-			mvaddstr(1, PREVIEW_COL, "[empty file]");
+			mvaddstr(previewrow, previewcol, "[empty file]");
 			return;
 		}
 
 		if (!is_text_file(fpath)) {
 			char szbuf[32];
-			mvprintw(1, PREVIEW_COL, "[binary %s]",
+			mvprintw(previewrow, previewcol, "[binary %s]",
 				 coolsize(sb.st_size));
 			(void)szbuf;
 			return;
@@ -8344,8 +8527,7 @@ static void preview_pane(const char *path)
 			return;
 
 		char line[PREVIEW_MAX_LINE];
-		int row = 1;
-		int maxrows = xlines - 2; /* Leave top and bottom lines */
+		int row = previewrow;
 
 		while (row < maxrows && fgets(line, sizeof(line), fp)) {
 			/* Strip trailing newline */
@@ -8368,7 +8550,7 @@ static void preview_pane(const char *path)
 					save = line[off + previewwidth];
 					line[off + previewwidth] = '\0';
 				}
-				mvaddstr(row, PREVIEW_COL, line + off);
+				mvaddstr(row, previewcol, line + off);
 				if (save)
 					line[off + previewwidth] = save;
 				++row;
@@ -8437,9 +8619,13 @@ static void redraw(char *path)
 {
 	getmaxyx(stdscr, xlines, xcols);
 
+	/* Auto-pick the preview layout fitting the terminal, unless set manually */
+	if (cfg.preview && !cfg.previewpin)
+		cfg.previewhoriz = (xcols < ((MIN_PREVIEW_COLS * 2) + 1));
+
 	int ncols = (xcols <= PATH_MAX) ? xcols : PATH_MAX;
-	/* Limit listing width when preview pane is active */
-	if (cfg.preview && xcols >= ((MIN_PREVIEW_COLS * 2) + 1)) {
+	/* Limit listing width when the vertical preview pane is active */
+	if (cfg.preview && !cfg.previewhoriz && xcols >= ((MIN_PREVIEW_COLS * 2) + 1)) {
 		int listcols = PREVIEW_BORDER_COL;
 		if (ncols > listcols)
 			ncols = listcols;
@@ -8565,7 +8751,7 @@ static void redraw(char *path)
 
 	/* Go to last entry */
 	if (onscreen < ndents) {
-		move(xlines - 2, 0);
+		move(xlines - 2 - PREVIEW_ROWS, 0);
 #ifdef ICONS_ENABLED
 		addstr(ICON_ARROW_DOWN);
 #else
@@ -9250,6 +9436,7 @@ nochange:
 		case SEL_HIDDEN: // fallthrough
 		case SEL_DETAIL: // fallthrough
 		case SEL_PREVIEW: // fallthrough
+		case SEL_PREVIEWLAYOUT: // fallthrough
 		case SEL_SORT:
 			switch (sel) {
 			case SEL_MFLTR:
@@ -9275,6 +9462,11 @@ nochange:
 				continue;
 			case SEL_PREVIEW:
 				cfg.preview ^= 1;
+				cfg.previewpin = 0; /* Back to auto-picked layout */
+				continue;
+			case SEL_PREVIEWLAYOUT:
+				cfg.previewhoriz ^= 1;
+				cfg.previewpin = 1;
 				continue;
 			default: /* SEL_SORT */
 				r = set_sort_flags(get_input(messages[MSG_ORDER]));
@@ -9867,6 +10059,12 @@ nochange:
 			if (!set_time_type(&presel))
 				goto nochange;
 			goto cdfalse_begin;
+		case SEL_COPYPATH:
+			if (!ndents)
+				goto nochange;
+			mkpath(path, pdents[cur].name, newpath);
+			printwait(copypathtoclipboard(newpath) ? newpath : messages[MSG_FAILED], &presel);
+			goto nochange;
 		case SEL_QUITCTX: // fallthrough
 		case SEL_QUITCD: // fallthrough
 		case SEL_QUIT:

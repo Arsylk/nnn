@@ -113,7 +113,9 @@ enum action {
 	SEL_SESSIONS,
 	SEL_EXPORT,
 	SEL_TIMETYPE,
+	SEL_COPYPATH,
 	SEL_PREVIEW,
+	SEL_PREVIEWLAYOUT,
 	SEL_QUITCTX,
 	SEL_QUITCD,
 	SEL_QUIT,
@@ -277,8 +279,12 @@ static struct key bindings[] = {
 	{ '>',            SEL_EXPORT },
 	/* Set time type */
 	{ 'T',            SEL_TIMETYPE },
+	/* Copy hovered file path to clipboard */
+	{ 'y',            SEL_COPYPATH },
 	/* Toggle preview pane */
 	{ 'P',            SEL_PREVIEW },
+	/* Toggle preview pane layout */
+	{ 'V',            SEL_PREVIEWLAYOUT },
 	/* Quit a context */
 	{ 'q',            SEL_QUITCTX },
 	/* Change dir on quit */
