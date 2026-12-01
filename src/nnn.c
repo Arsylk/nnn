@@ -75,7 +75,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <fts.h>
 #include <libgen.h>
 #include <limits.h>
 #ifndef NOLC
@@ -426,6 +425,7 @@ typedef struct {
 	uint_t plugparsed : 1;  /* Plugin kv pairs parsed */
 	uint_t lastctx    : 3;  /* Last context number visited */
 	uint_t reserved   : 1;  /* Adjust when adding/removing a field */
+	uint_t closedctx  : 3;  /* Last closed context number */
 } runstate;
 
 /* Contexts or workspaces */
@@ -499,6 +499,7 @@ static char hostname[_POSIX_HOST_NAME_MAX + 1];
 #ifndef NOFIFO
 static char *fifopath;
 #endif
+static char *env_optbuf; /* Backing storage for NNN_OPTS tokens */
 static ullong_t *ihashbmp;
 static ullong_t *dir_dispatched_bmp; /* dir inodes already dispatched (avoid double-count same subtree) */
 static struct entry *pdents;
@@ -592,7 +593,7 @@ alignas(max_align_t) static char g_tmpfpath[TMP_LEN_MAX];
 alignas(max_align_t) static char g_pipepath[TMP_LEN_MAX];
 
 /* Non-persistent runtime states */
-static runstate g_state = {.lastctx = CTX_INVALID};
+static runstate g_state = {.lastctx = CTX_INVALID, .closedctx = CTX_INVALID};
 
 /* Options to identify file MIME */
 #ifdef __APPLE__
@@ -853,15 +854,13 @@ static const char * const toks[] = {
 #define P_CPMVFMT 0
 #define P_CPMVRNM 1
 #define P_ARCHIVE 2
-#define P_REPLACE 3
-#define P_ARCHIVE_CMD 4
+#define P_ARCHIVE_CMD 3
 
 static const char * const patterns[] = {
 	SED" -i 's|^\\(\\(.*/\\)\\(.*\\)$\\)|#\\1\\n\\3|' '%s'",
 	SED" 's|^\\([^#/][^/]\\?.*\\)$|%s/\\1|;s|^#\\(/.*\\)$|\\1|' "
 		"'%s' | tr '\\n' '\\0' | xargs -0 -n2 sh -c '%s \"$0\" \"$@\" < /dev/tty'",
 	"\\.(bz|bz2|gz|tar|taz|tbz|tbz2|tgz|tzst|z|zip|zst)$", /* Basic formats that don't need external tools */
-	SED" -i 's|^%s\\(.*\\)$|%s\\1|' '%s'",
 	"xargs -0 %s %s < %s",
 };
 
@@ -2176,10 +2175,6 @@ static void rmtmpfile(void)
 
 static void endselection(bool endselmode)
 {
-	int fd;
-	ssize_t count;
-	char buf[sizeof(patterns[P_REPLACE]) + PATH_MAX + (TMP_LEN_MAX << 1)];
-
 	if (endselmode && g_state.selmode)
 		g_state.selmode = 0;
 
@@ -2187,51 +2182,49 @@ static void endselection(bool endselmode)
 	if (!listpath || !selbufpos)
 		return;
 
-	fd = create_tmp_file();
-	if (fd == -1) {
-		DPRINTF_S("couldn't create tmp file");
-		return;
-	}
+	size_t len, alloclen = 0, prefixlen = xstrlen(listroot), initlen = xstrlen(listpath);
+	char *pbuf = pselbuf, *end = pselbuf + selbufpos, *buf, *dst;
 
-	seltofile(fd, NULL, NEWLINE);
-	if (close(fd)) {
-		DPRINTF_S(strerror(errno));
-		printwarn(NULL);
-		return;
-	}
-
-	snprintf(buf, sizeof(buf), patterns[P_REPLACE], listpath, listroot, g_tmpfpath);
-	spawn_sh_exec(buf);
-
-	fd = open(g_tmpfpath, O_RDONLY);
-	if (fd == -1) {
-		DPRINTF_S(strerror(errno));
-		printwarn(NULL);
-		rmtmpfile();
-		return;
-	}
-
-	count = read(fd, pselbuf, selbuflen);
-	if (count < 0) {
-		DPRINTF_S(strerror(errno));
-		printwarn(NULL);
-		if (close(fd) || unlink(g_tmpfpath)) {
-			DPRINTF_S(strerror(errno));
+	/* Size the translated selection before replacing any paths. */
+	while (pbuf < end) {
+		len = xstrlen(pbuf) + 1;
+		if (is_prefix(pbuf, listpath, initlen)
+		    && (pbuf[initlen] == '/' || pbuf[initlen] == '\0'))
+			len = len - initlen + prefixlen;
+		if (len > UINT_MAX - alloclen) {
+			errno = ENOMEM;
+			errexit();
 		}
-		return;
+		alloclen += len;
+		pbuf += xstrlen(pbuf) + 1;
 	}
 
-	if (close(fd) || unlink(g_tmpfpath)) {
-		DPRINTF_S(strerror(errno));
-		printwarn(NULL);
+	if (!alloclen)
 		return;
+
+	buf = malloc(alloclen);
+	if (!buf)
+		errexit();
+
+	/* Keep filesystem names literal and preserve the NUL separators. */
+	for (pbuf = pselbuf, dst = buf; pbuf < end; pbuf += len) {
+		len = xstrlen(pbuf) + 1;
+		if (is_prefix(pbuf, listpath, initlen)
+		    && (pbuf[initlen] == '/' || pbuf[initlen] == '\0')) {
+			memcpy(dst, listroot, prefixlen); // NOLINT
+			dst += prefixlen;
+			memcpy(dst, pbuf + initlen, len - initlen);
+			dst += len - initlen;
+		} else {
+			memcpy(dst, pbuf, len);
+			dst += len;
+		}
 	}
 
-	selbufpos = count;
-	pselbuf[--count] = '\0';
-	for (--count; count > 0; --count)
-		if (pselbuf[count] == '\n' && pselbuf[count+1] == '/')
-			pselbuf[count] = '\0';
+	free(pselbuf);
+	pselbuf = buf;
+	selbufpos = selbuflen = alloclen;
+	findselpos = NULL;
 
 	writesel(pselbuf, selbufpos - 1);
 }
@@ -2901,6 +2894,18 @@ static bool cpmv_rename(int choice, const char *path)
 		spawn_sh_exec(buf);
 
 		count = entries_in_file(fd, buf, sizeof(buf), NEWLINE_CHAR);
+		/* External selections may not end with a NUL, so tr leaves the last
+		 * path without a newline and entries_in_file() does not count it.
+		 */
+		if (lseek(fd, -1, SEEK_END) != -1) {
+			if (read(fd, buf, 1) != 1)
+				goto finish;
+			if (buf[0] != NEWLINE_CHAR) {
+				if (write(fd, NEWLINE, 1) != 1)
+					goto finish;
+				++count;
+			}
+		}
 		if (!count)
 			goto finish;
 	} else
@@ -3212,15 +3217,16 @@ cleanup:
 
 static void write_lastdir(const char *curpath, const char *outfile)
 {
-	bool tilde = false, ok = false;
-	if (!outfile)
-		xstrsncpy(cfgpath + xstrlen(cfgpath), "/.lastd", 8);
+	bool use_g_buf = false, ok = false;
+	if (!outfile) {
+		mkpath(cfgpath, ".lastd", g_buf);
+		use_g_buf = true;
+	}
 	else
-		tilde = convert_tilde(outfile, g_buf);
+		use_g_buf = convert_tilde(outfile, g_buf);
 
-	int fd = open(outfile
-			? (tilde ? g_buf : outfile)
-			: cfgpath, O_CREAT | O_WRONLY | O_TRUNC, S_IWUSR | S_IRUSR);
+	int fd = open(use_g_buf ? g_buf : outfile,
+			O_CREAT | O_WRONLY | O_TRUNC, S_IWUSR | S_IRUSR);
 	if (fd >= 0) {
 		char *bufptr = g_buf;
 		size_t buflen = sizeof(g_buf) - 3;
@@ -4256,8 +4262,12 @@ static void addcmdtohist(char *cmd)
 		cmd_hist[lastcmdpos] = cmd;
 	}
 
-	if (new)
-		cmd_hist[++lastcmdpos] = xstrdup(cmd);
+	if (new) {
+		char *newcmd = xstrdup(cmd);
+
+		if (newcmd)
+			cmd_hist[++lastcmdpos] = newcmd;
+	}
 }
 
 #ifdef NORL
@@ -5243,6 +5253,9 @@ static void savecurctx(char *path, char *curname, int nextctx)
 	settings tmpcfg = cfg;
 	context *ctxr = &g_ctx[nextctx];
 
+	if (g_state.closedctx == nextctx)
+		g_state.closedctx = CTX_INVALID;
+
 	/* Save the last context number before switching to the new context */
 	g_state.lastctx = cfg.curctx;
 
@@ -6182,6 +6195,10 @@ static bool handle_archive(char *fpath /* in-out param */, char op)
 
 	if (op == 'x') {
 		char *name = xstrdup(xbasename(fpath));
+		if (!name) {
+			printwarn(NULL);
+			return FALSE;
+		}
 		char *suggest = strchr(name, '.');
 
 		if (suggest && (suggest != name))
@@ -6416,7 +6433,7 @@ static bool unmount(char *name, char *newpath, int *presel, char *currentpath)
 	static bool found = FALSE;
 #endif
 	char *tmp = name;
-	struct stat sb, psb;
+	struct stat sb, psb = {0};
 	bool child = FALSE;
 	bool parent = FALSE;
 	bool hovered = FALSE;
@@ -6525,32 +6542,30 @@ static void printkeys(kv *kvarr, char *buf, uchar_t max)
 	buf[i << 1] = '\0';
 }
 
+/* Show keys and get user's preferred key as input, uses g_buf */
+static int get_kv_input(kv *kvarr, char *pref, uchar_t max)
+{
+	int r = snprintf(g_buf, CMD_LEN_MAX, "%s%s", messages[MSG_KEYS], pref);
+
+	printkeys(kvarr, g_buf + r, max);
+	return get_input(g_buf);
+}
+
 static size_t handle_bookmark(const char *bmark, char *newpath)
 {
-	int fd = '\r';
+	int key = '\r';
 	size_t r;
 
-	if (maxbm || bmark) {
-		r = xstrsncpy(g_buf, messages[MSG_KEYS], CMD_LEN_MAX - 2); // Leave 2 chars for a marked directory
-
-		if (bmark) { /* There is a marked directory */
-			g_buf[--r] = ' ';
-			g_buf[++r] = ',';
-			g_buf[++r] = '\0';
-			++r;
-		}
-		printkeys(bookmark, g_buf + r - 1, maxbm);
-		printmsg(g_buf);
-		fd = get_input(NULL);
-	}
+	if (maxbm || bmark)
+		key = get_kv_input(bookmark, bmark ? " ," : "", maxbm);
 
 	r = FALSE;
-	if (fd == ',') /* Visit marked directory */
+	if (key == ',') /* Visit marked directory */
 		bmark ? xstrsncpy(newpath, bmark, PATH_MAX) : (r = MSG_NOT_SET);
-	else if (fd == '\r') { /* Visit bookmarks directory */
+	else if (key == '\r') { /* Visit bookmarks directory */
 		mkpath(cfgpath, toks[TOK_BM], newpath);
 		g_state.selbm = 1;
-	} else if (!get_kv_val(bookmark, newpath, fd, maxbm, NNN_BMS))
+	} else if (!get_kv_val(bookmark, newpath, key, maxbm, NNN_BMS))
 		r = MSG_INVALID_KEY;
 
 	if (!r && chdir(newpath) == -1) {
@@ -6603,16 +6618,16 @@ static void show_help(const char *path)
 	   "5Ret Rt l  Open%20'  First file/match\n"
 	       "9g ^A  Top%21J  Jump to entry/offset\n"
 	       "9G ^E  End%20^J  Toggle auto-advance on open\n"
+		  "c.  Toggle hidden%11d  Detail mode toggle\n"
 	      "8B (,)  Book(mark)%11b ^/  Select bookmark\n"
 		"a1-8  Context%11(Sh)Tab  Cycle/new context\n"
 	    "62Esc ^Q  Quit%19^y  Next young\n"
 		 "b^G  QuitCD%18Q  Pick/err, quit\n"
-	  "4q Alt+Esc  Quit context%12d  Detail mode toggle\n"
+	  "4q Alt+Esc  Quit context%12R  Reopen context\n"
 	"0\n"
 	"1FILTER & PROMPT\n"
 		  "c/  Filter%17^N  Toggle type-to-nav\n"
 		"aEsc  Exit prompt%12^L  Clear/apply filter\n"
-		  "c.  Toggle hidden\n"
 	"0\n"
 	"1FILES\n"
 	       "9o ^O  Open with%15n  Create new/link\n"
@@ -6748,6 +6763,7 @@ static void run_cmd_as_plugin(const char *file, ushort_t flags, enum action *act
 	xstrsncpy(g_buf, file, PATH_MAX);
 
 	len = xstrlen(g_buf);
+
 	if (len > 1 && g_buf[len - 1] == '*') {
 		flags &= ~F_CONFIRM; /* Skip user confirmation */
 		g_buf[len - 1] = '\0'; /* Get rid of trailing no confirmation symbol */
@@ -6925,8 +6941,9 @@ static bool run_plugin(char **path, const char *file, char *runfile, char *openf
 		cmd_as_plugin = TRUE;
 	}
 
-	if (mkfifo(g_pipepath, 0600) != 0)
+	if (mkfifo(g_pipepath, 0600) != 0) {
 		return FALSE;
+	}
 
 	exitcurses();
 
@@ -6937,7 +6954,6 @@ static bool run_plugin(char **path, const char *file, char *runfile, char *openf
 
 		if (wfd == -1)
 			_exit(EXIT_FAILURE);
-
 		/* Restore sigpipe handler to default */
 		sigaction(SIGPIPE, &(struct sigaction){.sa_handler = SIG_DFL}, NULL);
 
@@ -6985,7 +7001,6 @@ static bool run_plugin(char **path, const char *file, char *runfile, char *openf
 
 	/* wait for the child to finish. no zombies allowed */
 	waitpid(p, NULL, 0);
-
 	refresh();
 
 	unlink(g_pipepath);
@@ -7135,7 +7150,6 @@ static void dentfree(void)
 	free(du_tasks);
 }
 
-/* Walk a directory tree using readdir to reduce FTS overhead */
 static void du_pending_inc(du_group *group, bool inc_pending)
 {
 	if (inc_pending) {
@@ -7764,13 +7778,35 @@ static void populate(char *path, char *lastname)
 }
 
 #ifndef NOFIFO
+static int open_fifo(void)
+{
+	int flags = O_WRONLY | O_NONBLOCK | O_CLOEXEC;
+	struct stat sb;
+
+#ifdef O_NOFOLLOW
+	flags |= O_NOFOLLOW;
+#endif
+
+	int fd = open(fifopath, flags);
+	if (fd == -1)
+		return -1;
+
+	if (fstat(fd, &sb) == -1 || !S_ISFIFO(sb.st_mode)) {
+		close(fd);
+		errno = EINVAL;
+		return -1;
+	}
+
+	return fd;
+}
+
 static void notify_fifo(bool force)
 {
 	if (!fifopath)
 		return;
 
 	if (fifofd == -1) {
-		fifofd = open(fifopath, O_WRONLY|O_NONBLOCK|O_CLOEXEC);
+		fifofd = open_fifo();
 		if (fifofd == -1) {
 			if (errno != ENXIO)
 				/* Unexpected error, the FIFO file might have been removed */
@@ -7802,14 +7838,14 @@ static void notify_fifo(bool force)
 static void send_to_explorer(int *presel)
 {
 	if (nselected) {
-		int fd = open(fifopath, O_WRONLY|O_NONBLOCK|O_CLOEXEC, 0600);
+		int fd = open_fifo();
 		if ((fd == -1) || (seltofile(fd, NULL, NEWLINE) != (size_t)(selbufpos)))
 			printwarn(presel);
 		else {
 			resetselind();
 			clearselection();
 		}
-		if (fd > 1)
+		if (fd >= 0)
 			close(fd);
 	} else
 		notify_fifo(TRUE); /* Send opened path to NNN_FIFO */
@@ -8395,17 +8431,12 @@ static void preview_pane(const char *path)
 
 	/* Auto-detect .npreview plugin */
 	if (!previewer) {
-		previewer = malloc(xstrlen(plgpath) + xstrlen(utils[UTIL_NPREVIEW]) + 1);
-		if (previewer) {
+		previewer = malloc(PATH_MAX); /* mkpath() needs PATH_MAX and adds a '/' */
+		if (previewer)
 			mkpath(plgpath, utils[UTIL_NPREVIEW], previewer);
-			if (access(previewer, X_OK)) {
-				free(previewer);
-				previewer = NULL;
-			}
-		}
 	}
 
-	if (previewer) {
+	if (previewer && !access(previewer, X_OK)) {
 		int pipefd[2];
 		if (pipe(pipefd) == -1)
 			return;
@@ -8795,6 +8826,37 @@ static void showselsize(const char *path)
 	printmsg(coolsize(cfg.blkorder ? sz << blk_shift : sz));
 }
 
+static bool init_browse_context(char *ipath, char **path, char **lastdir, char **lastname)
+{
+#ifndef NOSSN
+	if (curssn[0] && load_session(curssn, path, lastdir, lastname, FALSE))
+		return TRUE;
+#endif
+	g_ctx[0].c_last[0] = '\0';
+	*lastdir = g_ctx[0].c_last;
+
+	if (g_state.initfile) {
+		xstrsncpy(g_ctx[0].c_name, xbasename(ipath), sizeof(g_ctx[0].c_name));
+		xdirname(ipath);
+	} else
+		g_ctx[0].c_name[0] = '\0';
+
+	*lastname = g_ctx[0].c_name;
+
+	xstrsncpy(g_ctx[0].c_path, ipath, PATH_MAX);
+	if (g_state.initfile) {
+		free(initpath);
+		initpath = ipath = getcwd(NULL, 0); // NOLINT
+		if (!initpath)
+			return FALSE;
+	}
+	*path = g_ctx[0].c_path;
+
+	g_ctx[0].c_fltr[0] = g_ctx[0].c_fltr[1] = '\0';
+	g_ctx[0].c_cfg = cfg;
+	return TRUE;
+}
+
 static bool browse(char *ipath, int pkey)
 {
 	alignas(max_align_t) char newpath[PATH_MAX];
@@ -8819,36 +8881,8 @@ static bool browse(char *ipath, int pkey)
 
 	getmaxyx(stdscr, xlines, xcols);
 
-#ifndef NOSSN
-	/* set-up first context */
-	if (!curssn[0] || !load_session(curssn, &path, &lastdir, &lastname, FALSE)) {
-#endif
-		g_ctx[0].c_last[0] = '\0';
-		lastdir = g_ctx[0].c_last; /* last visited directory */
-
-		if (g_state.initfile) {
-			xstrsncpy(g_ctx[0].c_name, xbasename(ipath), sizeof(g_ctx[0].c_name));
-			xdirname(ipath);
-		} else
-			g_ctx[0].c_name[0] = '\0';
-
-		lastname = g_ctx[0].c_name; /* last visited file name */
-
-		xstrsncpy(g_ctx[0].c_path, ipath, PATH_MAX);
-		/* If the initial path is a file, retain a way to return to start dir */
-		if (g_state.initfile) {
-			free(initpath);
-			initpath = ipath = getcwd(NULL, 0); // NOLINT
-			if (!initpath)
-				return FALSE;
-		}
-		path = g_ctx[0].c_path; /* current directory */
-
-		g_ctx[0].c_fltr[0] = g_ctx[0].c_fltr[1] = '\0';
-		g_ctx[0].c_cfg = cfg; /* current configuration */
-#ifndef NOSSN
-	}
-#endif
+	if (!init_browse_context(ipath, &path, &lastdir, &lastname))
+		return FALSE;
 
 	newpath[0] = runfile[0] = '\0';
 
@@ -9400,6 +9434,10 @@ nochange:
 		case SEL_MARK:
 			free(mark);
 			mark = xstrdup(path);
+			if (!mark) {
+				printwarn(&presel);
+				goto nochange;
+			}
 			printwait(mark, &presel);
 			goto nochange;
 		case SEL_BMARK:
@@ -9927,21 +9965,20 @@ nochange:
 			}
 
 			lazy_parse_plug();
-			if (!pkey) {
-				r = xstrsncpy(g_buf, messages[MSG_KEYS], CMD_LEN_MAX);
-				printkeys(plug, g_buf + r - 1, maxplug);
-				printmsg(g_buf);
-				r = get_input(NULL);
-				move(xlines - 1, 0); // Clear the line
-				clrtoeol();
-			} else {
+			if (!pkey)
+				r = get_kv_input(plug, " ?", maxplug);
+			else {
 				r = pkey;
 				pkey = '\0';
 			}
 
 			if (r != '\r') {
 				endselection(FALSE);
-				tmp = get_kv_val(plug, NULL, r, maxplug, NNN_PLUG);
+				if (r == '?') {
+					setenv("NNN_PLUGLIST", plgpath, 1);
+					tmp = "!>\"$NNN_PLUGLIST/.pluglist\"";
+				} else
+					tmp = get_kv_val(plug, NULL, r, maxplug, NNN_PLUG);
 				if (!tmp) {
 					printwait(messages[MSG_INVALID_KEY], &presel);
 					goto nochange;
@@ -9959,7 +9996,7 @@ nochange:
 					action = SEL_MAX;
 
 					if (!run_plugin(&path, tmp, (ndents ? pdents[cur].name : NULL), runfile,
-								 &lastname, &lastdir, &action)) {
+							&lastname, &lastdir, &action)) {
 						printwait(messages[MSG_FAILED], &presel);
 						goto nochange;
 					}
@@ -10065,6 +10102,20 @@ nochange:
 			mkpath(path, pdents[cur].name, newpath);
 			printwait(copypathtoclipboard(newpath) ? newpath : messages[MSG_FAILED], &presel);
 			goto nochange;
+		case SEL_REOPENCTX:
+			if ((g_state.closedctx != CTX_INVALID)
+			    && !g_ctx[g_state.closedctx].c_cfg.ctxactive) {
+				r = g_state.closedctx;
+				g_state.closedctx = CTX_INVALID;
+				g_ctx[r].c_cfg.ctxactive = 1;
+				g_ctx[r].c_cfg.curctx = r;
+				path = g_ctx[r].c_path;
+				lastdir = g_ctx[r].c_last;
+				lastname = g_ctx[r].c_name;
+				setcfg(g_ctx[r].c_cfg);
+				goto setwatch_begin;
+			}
+			goto statusbar_nochange;
 		case SEL_QUITCTX: // fallthrough
 		case SEL_QUITCD: // fallthrough
 		case SEL_QUIT:
@@ -10084,6 +10135,12 @@ nochange:
 				}
 
 				if (r != ctx) {
+					g_ctx[ctx].c_cfg = cfg;
+					if (ndents)
+						xstrsncpy(g_ctx[ctx].c_name, pdents[cur].name, NAME_MAX + 1);
+					else
+						g_ctx[ctx].c_name[0] = '\0';
+					g_state.closedctx = ctx;
 					g_ctx[ctx].c_cfg.ctxactive = 0;
 
 					/* Switch to next active context */
@@ -10584,6 +10641,7 @@ static void cleanup(void)
 	free(bookmark);
 	free(plug);
 	free(previewer);
+	free(env_optbuf);
 	if (lastcmdpos != INVALID_POS)
 		for (uchar_t pos = 0; pos <= lastcmdpos; ++pos)
 			free(cmd_hist[pos]);
@@ -10598,27 +10656,27 @@ static void cleanup(void)
 #endif
 }
 
-int main(int argc, char *argv[])
-{
-	char *arg = NULL;
-	int fd, opt, sort = 0, pkey = '\0'; /* Plugin key */
-	bool sepnul = FALSE;
-#ifndef NOMOUSE
-	mmask_t mask;
-	char *middle_click_env = xgetenv(env_cfg[NNN_MCLICK], "\0");
+struct optstate {
+	char *arg;
+	int sort;
+	int pkey; /* Plugin key */
+	bool hist_file;
+	bool sepnul;
+};
 
-	middle_click_key = ((middle_click_env[0] == '^') && middle_click_env[1])
-			    ? CONTROL(middle_click_env[1])
-			    : (uchar_t)middle_click_env[0];
+/* Returns -1 to continue, else the exit code */
+static int parse_opts(int argc, char *argv[], struct optstate *st)
+{
+	int fd, opt;
+
+#ifdef BSD_KQUEUE
+	optind = 1;
+	optreset = 1;
+#else
+	optind = 0; /* Full re-initialization (glibc, musl) */
 #endif
 
-	const char * const env_opts = xgetenv(env_cfg[NNN_OPTS], NULL);
-	int env_opts_id = env_opts ? (int)xstrlen(env_opts) : -1;
-	bool hist_file = FALSE;
-
-	while ((opt = (env_opts_id > 0
-		       ? env_opts[--env_opts_id]
-		       : getopt(argc, argv, "aAb:BcCdDeEfF:gHiJKl:nNop:P:QrRs:St:T:uUVxz0h"))) != -1) {
+	while ((opt = getopt(argc, argv, "aAb:BcCdDeEfF:gHiJKl:nNop:P:QrRs:St:T:uUVxz0h")) != -1) {
 		switch (opt) {
 #ifndef NOFIFO
 		case 'a':
@@ -10629,8 +10687,7 @@ int main(int argc, char *argv[])
 			cfg.autoenter = 0;
 			break;
 		case 'b':
-			if (env_opts_id < 0)
-				arg = optarg;
+			st->arg = optarg;
 			break;
 		case 'B':
 			g_state.usebsdtar = 1;
@@ -10654,16 +10711,14 @@ int main(int argc, char *argv[])
 			cfg.waitedit = 1;
 			break;
 		case 'f':
-			hist_file = TRUE;
+			st->hist_file = TRUE;
 			break;
 #ifndef NOFIFO
 		case 'F':
-			if (env_opts_id < 0) {
-				fd = atoi(optarg);
-				if ((fd < 0) || (fd > 1))
-					return EXIT_FAILURE;
-				g_state.fifomode = fd;
-			}
+			fd = atoi(optarg);
+			if ((fd < 0) || (fd > 1))
+				return EXIT_FAILURE;
+			g_state.fifomode = fd;
 			break;
 #endif
 		case 'g':
@@ -10687,8 +10742,7 @@ int main(int argc, char *argv[])
 #ifndef NOMOUSE
 #if NCURSES_MOUSE_VERSION > 1
 		case 'l':
-			if (env_opts_id < 0)
-				scroll_lines = atoi(optarg);
+			scroll_lines = atoi(optarg);
 			break;
 #endif
 #endif
@@ -10704,9 +10758,6 @@ int main(int argc, char *argv[])
 			cfg.nonavopen = 1;
 			break;
 		case 'p':
-			if (env_opts_id >= 0)
-				break;
-
 			g_state.picker = 1;
 			if (!(optarg[0] == '-' && optarg[1] == '\0')) {
 				fd = open(optarg, O_WRONLY | O_CREAT, 0600);
@@ -10716,6 +10767,7 @@ int main(int argc, char *argv[])
 				}
 
 				close(fd);
+				free(selpath);
 				selpath = abspath(optarg, NULL, NULL);
 				if (!selpath) {
 					xerror();
@@ -10726,8 +10778,8 @@ int main(int argc, char *argv[])
 			}
 			break;
 		case 'P':
-			if (env_opts_id < 0 && !optarg[1])
-				pkey = (uchar_t)optarg[0];
+			if (!optarg[1])
+				st->pkey = (uchar_t)optarg[0];
 			break;
 		case 'Q':
 			g_state.forcequit = 1;
@@ -10743,8 +10795,7 @@ int main(int argc, char *argv[])
 			break;
 #ifndef NOSSN
 		case 's':
-			if (env_opts_id < 0)
-				xstrsncpy(curssn, optarg, NAME_MAX);
+			xstrsncpy(curssn, optarg, NAME_MAX);
 			break;
 		case 'S':
 			g_state.prstssn = 1;
@@ -10753,12 +10804,10 @@ int main(int argc, char *argv[])
 			break;
 #endif
 		case 't':
-			if (env_opts_id < 0)
-				idletimeout = atoi(optarg);
+			idletimeout = atoi(optarg);
 			break;
 		case 'T':
-			if (env_opts_id < 0)
-				sort = (uchar_t)optarg[0];
+			st->sort = (uchar_t)optarg[0];
 			break;
 		case 'u':
 			cfg.prefersel = 1;
@@ -10779,7 +10828,7 @@ int main(int argc, char *argv[])
 			filterfn = &visible_fuzzy;
 			break;
 		case '0':
-			sepnul = TRUE;
+			st->sepnul = TRUE;
 			break;
 		case 'h':
 			usage();
@@ -10788,9 +10837,82 @@ int main(int argc, char *argv[])
 			usage();
 			return EXIT_FAILURE;
 		}
-		if (env_opts_id == 0)
-			env_opts_id = -1;
 	}
+
+	return -1;
+}
+
+/* Split NNN_OPTS into argv tokens; a leading '-' is added to the first if missing */
+static int parse_env_opts(const char *env_opts, struct optstate *st)
+{
+	size_t len = xstrlen(env_opts);
+	char *buf = malloc(len + 2);
+	char **av = malloc(sizeof(char *) * (len + 2));
+	int ac = 1, ret;
+
+	if (!buf || !av) {
+		free(buf);
+		free(av);
+		xerror();
+		return EXIT_FAILURE;
+	}
+
+	env_optbuf = buf; /* st->arg may point into it */
+	char *p = buf;
+
+	av[0] = "nnn";
+	for (const char *s = env_opts; *s;) {
+		while (*s && ISSPACE(*s))
+			++s;
+		if (!*s)
+			break;
+
+		av[ac++] = p;
+		if (ac == 2 && *s != '-')
+			*p++ = '-';
+		while (*s && !ISSPACE(*s))
+			*p++ = *s++;
+		*p++ = '\0';
+	}
+	av[ac] = NULL;
+
+	ret = ac > 1 ? parse_opts(ac, av, st) : -1;
+
+	/* getopt moves non-option words to the end, optind then points at the first */
+	if (ret == -1 && optind < ac) {
+		fprintf(stderr, "nnn: NNN_OPTS: unexpected '%s'\n", av[optind]);
+		ret = EXIT_FAILURE;
+	}
+
+	free(av);
+	return ret;
+}
+
+int main(int argc, char *argv[])
+{
+	char *arg = NULL;
+	int fd, ret, opt;
+	struct optstate ost = {NULL, 0, '\0', FALSE, FALSE};
+#ifndef NOMOUSE
+	mmask_t mask;
+	char *middle_click_env = xgetenv(env_cfg[NNN_MCLICK], "\0");
+
+	middle_click_key = ((middle_click_env[0] == '^') && middle_click_env[1])
+			    ? CONTROL(middle_click_env[1])
+			    : (uchar_t)middle_click_env[0];
+#endif
+
+	const char * const env_opts = xgetenv(env_cfg[NNN_OPTS], NULL);
+
+	/* NNN_OPTS first, so that program options override it */
+	if (env_opts && (ret = parse_env_opts(env_opts, &ost)) != -1)
+		return ret;
+	if ((ret = parse_opts(argc, argv, &ost)) != -1)
+		return ret;
+
+	arg = ost.arg;
+	int sort = ost.sort, pkey = ost.pkey;
+	bool hist_file = ost.hist_file, sepnul = ost.sepnul;
 
 #ifdef DEBUG
 	enabledbg();
@@ -10980,7 +11102,22 @@ int main(int argc, char *argv[])
 
 	fifopath = xgetenv("NNN_FIFO", NULL);
 	if (fifopath) {
-		if (mkfifo(fifopath, 0600) != 0 && !(errno == EEXIST && access(fifopath, W_OK) == 0)) {
+		struct stat sb;
+
+		if (mkfifo(fifopath, 0600) != 0 && errno != EEXIST) {
+			xerror();
+			return EXIT_FAILURE;
+		}
+		if (lstat(fifopath, &sb) != 0) {
+			xerror();
+			return EXIT_FAILURE;
+		}
+		if (!S_ISFIFO(sb.st_mode)) {
+			errno = EINVAL;
+			xerror();
+			return EXIT_FAILURE;
+		}
+		if (access(fifopath, W_OK) != 0) {
 			xerror();
 			return EXIT_FAILURE;
 		}

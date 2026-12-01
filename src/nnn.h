@@ -117,6 +117,7 @@ enum action {
 	SEL_PREVIEW,
 	SEL_PREVIEWLAYOUT,
 	SEL_QUITCTX,
+	SEL_REOPENCTX,
 	SEL_QUITCD,
 	SEL_QUIT,
 	SEL_QUITERR,
@@ -285,6 +286,8 @@ static struct key bindings[] = {
 	{ 'P',            SEL_PREVIEW },
 	/* Toggle preview pane layout */
 	{ 'V',            SEL_PREVIEWLAYOUT },
+	/* Reopen the last closed context */
+	{ 'R',            SEL_REOPENCTX },
 	/* Quit a context */
 	{ 'q',            SEL_QUITCTX },
 	/* Change dir on quit */
